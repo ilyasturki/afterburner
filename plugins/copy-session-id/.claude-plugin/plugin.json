@@ -1,0 +1,5 @@
+{
+  "name": "copy-session-id",
+  "version": "0.1.0",
+  "description": "Adds /copy-session-id, which copies the session's ID to the clipboard"
+}

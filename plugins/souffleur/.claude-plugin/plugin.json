@@ -1,0 +1,9 @@
+{
+  "name": "souffleur",
+  "version": "0.1.0",
+  "description": "Listens to both sides of a call and hands Claude the live transcript when you ask for help",
+  "author": {
+    "name": "Ilyas Turki"
+  },
+  "types": "./types/index.d.ts"
+}

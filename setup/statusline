@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Status line for Claude Code, wired up via `statusLine.command` in settings.json.
+# Reads the harness JSON payload on stdin and prints one line.
+
+set -uo pipefail
+
+payload=$(cat)
+[[ -n $payload ]] || exit 0
+
+# One field per line: with IFS=$'\t', read collapses runs of tabs (tab counts as
+# IFS whitespace), which silently shifts every field after an absent one.
+mapfile -t f < <(jq -r '[
+    (.model.display_name // "?"),
+    (.effort.level // ""),
+    ((.context_window.used_percentage // 0) | round),
+    (.context_window.total_input_tokens // 0),
+    (.context_window.context_window_size // 0),
+    (.agent.name // ""),
+    (if .fast_mode then "1" else "" end),
+    (if .prompt_cache.caching_observed then "1" else "" end),
+    (if .prompt_cache.warm then "1" else "" end),
+    ((.prompt_cache.expires_at // 0) | floor),
+    (.session_name // ""),
+    (.worktree.branch // ""),
+    (.workspace.current_dir // .cwd // "")
+  ] | .[] | tostring' <<<"$payload" 2>/dev/null)
+((${#f[@]} == 13)) || exit 0
+
+model=${f[0]} effort=${f[1]} ctx_pct=${f[2]} ctx_used=${f[3]} ctx_size=${f[4]}
+agent=${f[5]} fast=${f[6]} caching=${f[7]} warm=${f[8]} cache_expires=${f[9]}
+session=${f[10]} branch=${f[11]} cwd=${f[12]}
+[[ -n $branch || -z $cwd ]] || branch=$(git -C "$cwd" branch --show-current 2>/dev/null)
+
+now=$(date +%s)
+
+five_pct=-1 week_pct=-1
+mapfile -t w < <(jq -r --argjson now "$now" '
+  .rate_limits // {}
+  | (.five_hour // {}), (.seven_day // {})
+  | if (.used_percentage | type) == "number" and (.resets_at // 0) > $now
+    then (.used_percentage | round), (.resets_at | floor) else -1, 0 end
+  | tostring' <<<"$payload" 2>/dev/null)
+((${#w[@]} == 4)) && five_pct=${w[0]} five_resets=${w[1]} week_pct=${w[2]} week_resets=${w[3]}
+
+esc=$'\e'
+dim="${esc}[2m" reset="${esc}[0m" bold="${esc}[1m"
+red="${esc}[31m" green="${esc}[32m" yellow="${esc}[33m"
+magenta="${esc}[35m" cyan="${esc}[36m"
+
+# Thousands separators cost more width than they buy on one line.
+compact() {
+  local n=${1:-0}
+  if ((n >= 1000000)); then
+    printf '%d.%dM' $((n / 1000000)) $((n % 1000000 / 100000))
+  elif ((n >= 1000)); then
+    printf '%dk' $((n / 1000))
+  else
+    printf '%d' "$n"
+  fi
+}
+
+span() {
+  local s=$1
+  ((s < 0)) && s=0
+  if ((s >= 86400)); then
+    printf '%dd%02dh' $((s / 86400)) $((s % 86400 / 3600))
+  elif ((s >= 3600)); then
+    printf '%dh%02dm' $((s / 3600)) $((s % 3600 / 60))
+  elif ((s >= 60)); then
+    printf '%dm' $((s / 60))
+  else
+    printf '%ds' "$s"
+  fi
+}
+
+pct() {
+  local color=${2-$green}
+  if (($1 >= 90)); then
+    color=$red
+  elif (($1 >= 70)); then
+    color=$yellow
+  fi
+  printf '%s' "${color}$1%${reset}"
+}
+
+limit() {
+  printf '%s' "${dim}$1${reset} $(pct "$2" "") $(span $(($3 - now)))"
+}
+
+segments=()
+
+# Drop the trailing qualifier ("Opus 5 (1M context)"); the window size it refers
+# to is already spelled out by the context segment.
+seg="${bold}${model%% (*}${reset}"
+[[ -n $effort ]] && seg+=" ${magenta}${effort}${reset}"
+[[ -n $fast ]] && seg+=" ${yellow}⚡${reset}"
+segments+=("$seg")
+
+if ((ctx_size > 0)); then
+  segments+=("$(pct "$ctx_pct") ${dim}$(compact "$ctx_used")/$(compact "$ctx_size")${reset}")
+fi
+
+if [[ -n $caching ]]; then
+  left=$((cache_expires - now))
+  if [[ -z $warm ]] || ((left <= 0)); then
+    segments+=("${red}♨  off${reset}")
+  elif ((left < 600)); then
+    segments+=("${yellow}♨  $(span "$left")${reset}")
+  else
+    segments+=("${cyan}♨  $(span "$left")${reset}")
+  fi
+fi
+
+((five_pct >= 0)) && segments+=("$(limit 5h "$five_pct" "$five_resets")")
+((week_pct >= 0)) && segments+=("$(limit 7d "$week_pct" "$week_resets")")
+[[ -n $session ]] && segments+=("${cyan}${session}${reset}")
+[[ -n $branch ]] && segments+=("${branch}")
+
+line=""
+for i in "${!segments[@]}"; do
+  ((i > 0)) && line+="${dim} · ${reset}"
+  line+="${segments[i]}"
+done
+
+# Absent outside a subagent, so the arrow only ever shows when one is running.
+[[ -n $agent ]] && line+="  ${magenta}← ${agent}${reset}"
+
+printf '%s' "$line"
+
+exit 0

@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<!--
+  Code/terminal card template for the writing skill's twitter-register images.
+
+  HOW TO USE
+  - Edit the .name in the title bar and the content inside <pre>.
+  - Single pane: leave .grid as one column (default below).
+  - Before/after: set `.grid { grid-template-columns: 1fr 1fr; }`,
+    duplicate the .pane block, add class `left` to the first pane,
+    and use the `.tag before` / `.tag after` badges.
+  - Render: serve over http and screenshot with headless chromium
+    (see SKILL.md). Set --window-size height to card height + ~92.
+
+  The card fills the frame and the code is large on purpose, so the
+  text stays readable when the image is shown small in a timeline.
+
+  SYNTAX SPANS available inside <pre>:
+    .prompt  blue shell prompt      .err   red error text
+    .caret   dim caret/source line  .dim   dim italic ("... 28 more lines")
+    .bullet  green nested bullet    .type  orange type name
+    .note    blue "note:" label
+-->
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html { background: radial-gradient(circle at 30% 0%, #1a2030 0%, #0b0e14 60%); }
+  body {
+    min-height: 100vh; width: 1500px; padding: 46px;
+    display: flex; align-items: center; justify-content: center;
+    font-family: -apple-system, "Segoe UI", sans-serif;
+  }
+  .card {
+    width: 100%;                  /* fills the frame minus the 46px margin */
+    background: #11151c;
+    border: 1px solid #232a36;
+    border-radius: 18px;
+    box-shadow: 0 30px 70px rgba(0,0,0,.55);
+    overflow: hidden;
+  }
+  .bar {
+    display: flex; align-items: center; gap: 10px;
+    padding: 19px 24px;
+    background: #161b22;
+    border-bottom: 1px solid #232a36;
+  }
+  .dot { width: 15px; height: 15px; border-radius: 50%; }
+  .r { background: #ff5f57; } .y { background: #febc2e; } .g { background: #28c840; }
+  .bar .name {
+    margin-left: 12px; color: #6e7681;
+    font-family: "JetBrains Mono", "SF Mono", Menlo, monospace; font-size: 19px;
+  }
+  .grid { display: grid; grid-template-columns: 1fr; }   /* 1fr 1fr for before/after */
+  .pane { padding: 34px 38px 38px; }
+  .pane.left { border-right: 1px solid #232a36; }
+  .tag {
+    display: inline-block; font-size: 16px; font-weight: 700;
+    letter-spacing: .5px; padding: 6px 14px; border-radius: 8px;
+    margin-bottom: 22px;
+  }
+  .tag.before { background: rgba(255,123,114,.12); color: #ff7b72; }
+  .tag.after  { background: rgba(126,231,135,.12); color: #7ee787; }
+  pre {
+    font-family: "JetBrains Mono", "SF Mono", Menlo, monospace;
+    font-size: 27px; line-height: 1.6; color: #c9d1d9;
+    white-space: pre-wrap;
+  }
+  .prompt { color: #58a6ff; }
+  .err    { color: #ff7b72; }
+  .caret  { color: #5b6470; }
+  .dim    { color: #5b6470; font-style: italic; }
+  .bullet { color: #7ee787; }
+  .type   { color: #ffa657; }
+  .note   { color: #79c0ff; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="bar">
+      <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+      <span class="name">~/nixos</span>
+    </div>
+    <div class="grid">
+      <div class="pane">
+<pre><span class="prompt">$</span> nixos-rebuild switch
+building the system configuration...
+<span class="bullet">  &bull; activating the new generation</span>
+done. switched to generation 142.</pre>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

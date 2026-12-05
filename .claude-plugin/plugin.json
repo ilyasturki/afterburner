@@ -1,0 +1,11 @@
+{
+  "name": "afterburner",
+  "version": "0.1.0",
+  "description": "Ilyas Turki's Claude Code skills: clarify before building, commit, refactor, land, release, test, explain, write, and run a backlog as parallel sessions.",
+  "author": {
+    "name": "Ilyas Turki",
+    "url": "https://github.com/ilyasturki"
+  },
+  "repository": "https://github.com/ilyasturki/afterburner",
+  "license": "MIT"
+}

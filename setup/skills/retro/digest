@@ -1,0 +1,639 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import re
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+HOME = Path.home()
+DATA = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share"))
+STORE = DATA / "retro"
+COVERED = STORE / "covered"
+PENDING = STORE / "pending"
+OUT = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "retro" / "digest.md"
+
+HOSTS = ("desktop", "laptop", "server", "work")
+AGENT_SYNC = {"home": ("desktop", "laptop", "server"), "work": ("work",)}
+SSH_SECONDS = 300
+CHROME = "/mnt/c/Users/*/AppData/Local/Google/Chrome/User Data/*/History"
+CHROME_EPOCH = 11644473600
+FIRST_RUN_DAYS = 3
+LOOKBACK_DAYS = 14
+TRACE_DAYS = 14
+OPENING_DAYS = 30
+OPENING_CHARS = 160
+USE_DAYS = 30
+SKILL_USE = re.compile(rb'"name":"Skill","input":\{"skill":"([^"]+)"|<command-name>/?([\w:.-]+)</command-name>')
+MCP_USE = re.compile(rb'"name":"mcp__(.+?)__')
+BASH_USE = re.compile(rb'"name":"Bash","input":\{"command":"((?:[^"\\]|\\.)*)"')
+MESSAGE_CHARS = 500
+MESSAGES_KEPT = 30
+ERRORS_KEPT = 4
+
+NOISE = ("<task-notification", "<local-command", "<system-reminder", "<artifact-content", "<command-message", "<bash-std")
+MACHINE_TURNS = {"peer", "task_notification", "system"}
+
+
+def clip(text: str, limit: int = MESSAGE_CHARS) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def local(stamp) -> datetime | None:
+    try:
+        if isinstance(stamp, (int, float)):
+            return datetime.fromtimestamp(stamp / 1000 if stamp > 1e11 else stamp)
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
+class Session:
+    def __init__(self, tool: str, path: Path, offset: int):
+        self.tool, self.path, self.resumed = tool, path, offset > 0
+        self.cwd = self.title = self.kind = self.origin = ""
+        self.start = self.end = None
+        self.messages: list[tuple[int, datetime | None, str]] = []
+        self.errors: list[tuple[int, str, str]] = []
+        self.tools: Counter = Counter()
+        self.failed: Counter = Counter()
+        self.skills: Counter = Counter()
+        self.interrupted = self.denied = self.compacted = self.subagents = 0
+        self.cost = 0.0
+
+    def seen(self, stamp) -> datetime | None:
+        at = local(stamp)
+        if at:
+            self.start = self.start or at
+            self.end = at
+        return at
+
+    def say(self, line: int, at: datetime | None, text: str) -> None:
+        typed = re.match(r"<bash-input>(.*?)</bash-input>", text.strip(), re.S)
+        text = f"! {typed[1]}" if typed else re.sub(r"</?pasted_content[^>]*>", " ", text)
+        text = re.sub(r"(\[Image #\d+\]\s*)+", "[images] ", text).strip()
+        if text.startswith("[Request interrupted"):
+            self.interrupted += 1
+        elif text and not text.startswith(NOISE):
+            command = re.match(r"<command-name>/?([^<]+)</command-name>", text)
+            if command:
+                self.skills[command[1].strip()] += 1
+                args = re.search(r"<command-args>(.*?)</command-args>", text, re.S)
+                text = f"/{command[1].strip()} {args[1] if args else ''}"
+            self.messages.append((line, at, clip(text)))
+
+    def fail(self, line: int, tool: str, text: str) -> None:
+        self.failed[tool] += 1
+        if len(self.errors) < ERRORS_KEPT:
+            self.errors.append((line, tool, clip(text, 220)))
+
+    def render(self) -> str:
+        span = ""
+        if self.start and self.end:
+            minutes = int((self.end - self.start).total_seconds() // 60)
+            span = f"{self.start:%Y-%m-%d %H:%M}, {minutes} min"
+        host = f"{self.origin} · " if self.origin else ""
+        head = f"## {self.tool} · {host}{self.cwd.replace(str(HOME), '~') or '?'} · {span}"
+        path = f"{self.origin}:{key_of(self.path)}" if self.origin else self.path
+        facts = [self.kind + (", resumed" if self.resumed else "")]
+        if self.title:
+            facts.append(f"« {clip(self.title, 80)} »")
+        calls = sum(self.tools.values())
+        if calls:
+            facts.append(f"{calls} tool calls")
+        if self.failed:
+            worst = ", ".join(f"{name} ×{n}" for name, n in self.failed.most_common(4))
+            facts.append(f"{sum(self.failed.values())} failed ({worst})")
+        for label, count in (
+            ("interrupted", self.interrupted),
+            ("denied", self.denied),
+            ("compacted", self.compacted),
+            ("subagents", self.subagents),
+        ):
+            if count:
+                facts.append(f"{label} ×{count}")
+        if self.skills:
+            facts.append("skills: " + ", ".join(self.skills))
+        if self.cost:
+            facts.append(f"${self.cost:.2f}")
+        out = [head, f"`{path}`", " · ".join(f for f in facts if f)]
+        kept = self.messages
+        if len(kept) > MESSAGES_KEPT:
+            half = MESSAGES_KEPT // 2
+            kept = kept[:half] + [(0, None, f"… {len(self.messages) - 2 * half} more messages …")] + kept[-half:]
+        day = self.start.date() if self.start else None
+        for line, at, text in kept:
+            where = f"L{line} " if line else ""
+            if at:
+                where += f"{at:%H:%M} " if at.date() == day else f"{at:%d/%m %H:%M} "
+                day = at.date()
+            out.append(f"- {where}{text}")
+        for line, tool, text in self.errors:
+            out.append(f"- L{line} ✗ {tool}: {text}")
+        return "\n".join(out)
+
+
+def rows(path: Path, offset: int):
+    with open(path, "rb") as handle:
+        number, left = 0, offset
+        while left > 0:
+            chunk = handle.read(min(left, 1 << 20))
+            if not chunk:
+                break
+            number += chunk.count(b"\n")
+            left -= len(chunk)
+        for raw in handle:
+            number += 1
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                yield number, row
+
+
+def text_of(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") in ("text", "input_text"))
+    return ""
+
+
+def read_claude(path: Path, offset: int) -> Session:
+    s = Session("claude", path, offset)
+    names: dict[str, str] = {}
+    headless = background = False
+    for line, row in rows(path, offset):
+        kind = row.get("type")
+        s.cwd = s.cwd or row.get("cwd", "")
+        headless |= row.get("entrypoint") == "sdk-cli"
+        background |= row.get("sessionKind") == "bg"
+        if kind in ("custom-title", "ai-title"):
+            s.title = row.get("customTitle") or row.get("aiTitle") or s.title
+        elif kind == "cost-state":
+            s.cost = row.get("totalCostUSD") or s.cost
+        elif kind == "system" and row.get("subtype") == "compact_boundary":
+            s.compacted += 1
+        elif kind == "assistant":
+            s.seen(row.get("timestamp"))
+            for block in (row.get("message") or {}).get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    name = block.get("name", "?")
+                    names[block.get("id", "")] = name
+                    s.tools[name] += 1
+                    if name == "Skill":
+                        s.skills[str((block.get("input") or {}).get("skill", "?"))] += 1
+                    elif name == "Agent":
+                        s.subagents += 1
+        elif kind == "user":
+            at = s.seen(row.get("timestamp"))
+            if row.get("toolDenialKind"):
+                s.denied += 1
+            content = (row.get("message") or {}).get("content")
+            for block in content if isinstance(content, list) else []:
+                if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error"):
+                    s.fail(line, names.get(block.get("tool_use_id", ""), "?"), text_of(block.get("content")))
+            if row.get("isMeta") or row.get("isCompactSummary") or row.get("turnOrigin") in MACHINE_TURNS:
+                continue
+            s.say(line, at, text_of(content))
+    s.kind = "headless" if headless else "background" if background else "interactive"
+    return s
+
+
+def read_codex(path: Path, offset: int) -> Session:
+    s = Session("codex", path, offset)
+    s.kind = "interactive"
+    for line, row in rows(path, offset):
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        at = s.seen(row.get("timestamp"))
+        if row.get("type") == "session_meta":
+            s.cwd = payload.get("cwd", "")
+            if "exec" in str(payload.get("originator", "")):
+                s.kind = "headless"
+        elif payload.get("type") == "item_completed":
+            item = payload.get("item") or {}
+            if item.get("type") == "UserMessage":
+                s.say(line, at, text_of(item.get("content")))
+            elif item.get("type") == "CommandExecution":
+                s.tools["exec"] += 1
+                if item.get("exit_code"):
+                    command = item.get("command")
+                    shown = command[-1] if isinstance(command, list) and command else str(command)
+                    s.fail(line, "exec", f"{shown} → {item.get('aggregated_output', '')[-160:]}")
+            elif item.get("type") not in ("Reasoning", "AgentMessage", None):
+                s.tools[str(item.get("kind") or item.get("type"))] += 1
+        elif payload.get("type") == "turn_aborted":
+            s.interrupted += 1
+    return s
+
+
+def read_omp(path: Path, offset: int) -> Session:
+    s = Session("omp", path, offset)
+    s.kind = "interactive"
+    children = path.with_suffix("")
+    if children.is_dir():
+        s.subagents = sum(1 for child in children.glob("*.jsonl") if child.name != "changes.jsonl")
+    for line, row in rows(path, offset):
+        kind = row.get("type")
+        if kind == "session":
+            s.cwd = row.get("cwd", "")
+            s.title = row.get("title") or s.title
+        elif kind == "title_change":
+            s.title = row.get("title") or s.title
+        elif kind == "message":
+            message = row.get("message") or {}
+            at = s.seen(row.get("timestamp"))
+            role = message.get("role")
+            if role == "user" and message.get("attribution") == "user":
+                s.say(line, at, text_of(message.get("content")))
+            elif role == "assistant":
+                s.interrupted += message.get("stopReason") == "aborted"
+                for block in message.get("content") or []:
+                    if isinstance(block, dict) and block.get("type") == "toolCall":
+                        s.tools[block.get("name", "?")] += 1
+            elif role == "toolResult" and message.get("isError"):
+                s.fail(line, message.get("toolName", "?"), text_of(message.get("content")))
+    return s
+
+
+def sources():
+    claude = Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".config/claude")) / "projects"
+    codex = Path(os.environ.get("CODEX_HOME", DATA / "codex")) / "sessions"
+    omp = DATA / "pi" / "sessions"
+    yield read_claude, claude.glob("*/*.jsonl")
+    yield read_codex, codex.glob("*/*/*/rollout-*.jsonl")
+    yield read_omp, omp.glob("*/*.jsonl")
+
+
+def load_covered() -> dict[str, int]:
+    covered: dict[str, int] = {}
+    if COVERED.exists():
+        for entry in COVERED.read_text().splitlines():
+            key, _, size = entry.rpartition("\t")
+            if key and size.isdigit():
+                covered[key] = int(size)
+    return covered
+
+
+def key_of(path: Path) -> str:
+    return str(path).replace(str(HOME), "~", 1)
+
+
+def own_run(session: Session) -> bool:
+    return bool(session.messages) and session.messages[0][2].lstrip("/").startswith("retro")
+
+
+def floor_of(since: float | None, covered: dict[str, int], group: str = "") -> float:
+    if since:
+        return since
+    if f"@{group}" in covered:
+        return covered[f"@{group}"] - 86400 * LOOKBACK_DAYS
+    if COVERED.exists():
+        return COVERED.stat().st_mtime - 86400 * LOOKBACK_DAYS
+    return time.time() - 86400 * FIRST_RUN_DAYS
+
+
+def sessions(floor: float, covered: dict[str, int], until: float | None, origin: str = "") -> tuple[list[Session], dict[str, int]]:
+    found: list[Session] = []
+    reached: dict[str, int] = {}
+    for reader, paths in sources():
+        for path in paths:
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            if stat.st_mtime < floor:
+                continue
+            offset = covered.get(key_of(path), 0)
+            if stat.st_size <= offset:
+                continue
+            session = reader(path, offset)
+            session.origin = origin
+            if until and session.start and session.start.timestamp() >= until:
+                continue
+            reached[key_of(path)] = stat.st_size
+            if not own_run(session) and (session.messages or session.tools):
+                found.append(session)
+    return found, reached
+
+
+def opening(path: Path) -> Session | None:
+    s = Session("claude", path, 0)
+    for line, row in rows(path, 0):
+        if row.get("entrypoint") == "sdk-cli" or row.get("sessionKind") == "bg":
+            return None
+        if row.get("type") != "user" or row.get("isMeta") or row.get("isCompactSummary"):
+            continue
+        if row.get("turnOrigin") in MACHINE_TURNS:
+            continue
+        s.cwd = row.get("cwd", "")
+        s.say(line, s.seen(row.get("timestamp")), text_of((row.get("message") or {}).get("content")))
+        if s.messages and re.fullmatch(r"/\S+\s*", s.messages[-1][2]):
+            s.messages.pop()
+        if s.messages:
+            return None if own_run(s) else s
+    return None
+
+
+def openings(origin: str = "") -> list[tuple[float, str]]:
+    floor = time.time() - 86400 * OPENING_DAYS
+    claude = Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".config/claude")) / "projects"
+    host = f"{origin} " if origin else ""
+    found = []
+    for path in claude.glob("*/*.jsonl"):
+        try:
+            recent = path.stat().st_mtime >= floor
+        except OSError:
+            continue
+        s = opening(path) if recent else None
+        if s and s.start:
+            line = f"{s.start:%d/%m} {host}{s.cwd.replace(str(HOME), '~')}: {clip(s.messages[0][2], OPENING_CHARS)}"
+            found.append((s.start.timestamp(), line))
+    return found
+
+
+def scripts_dir() -> Path:
+    return Path(__file__).resolve().parents[4] / "scripts"
+
+
+def script_names() -> tuple[list[str], re.Pattern | None]:
+    scripts = sorted(p.name for p in scripts_dir().iterdir() if p.is_file() and os.access(p, os.X_OK))
+    if not scripts:
+        return scripts, None
+    return scripts, re.compile(rb"(?<![\w./-])(" + b"|".join(re.escape(n.encode()) for n in scripts) + rb")(?![\w.-])")
+
+
+def agent_uses() -> dict[str, Counter]:
+    floor = time.time() - 86400 * USE_DAYS
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".config/claude"))
+    _, named = script_names()
+    uses = {"skills": Counter(), "mcp": Counter(), "scripts": Counter()}
+    for path in (config / "projects").glob("**/*.jsonl"):
+        try:
+            if path.stat().st_mtime < floor:
+                continue
+            handle = open(path, "rb")
+        except OSError:
+            continue
+        with handle:
+            for raw in handle:
+                if b"<command-name>" in raw:
+                    for tool, typed in SKILL_USE.findall(raw):
+                        uses["skills"][(tool or typed).decode().rpartition(":")[2]] += 1
+                if b'"type":"assistant"' not in raw or b'"tool_use"' not in raw:
+                    continue
+                for tool, typed in SKILL_USE.findall(raw):
+                    uses["skills"][(tool or typed).decode().rpartition(":")[2]] += 1
+                for server in MCP_USE.findall(raw):
+                    uses["mcp"][server.decode()] += 1
+                for command in BASH_USE.findall(raw) if named else ():
+                    for name in set(named.findall(command)):
+                        uses["scripts"][name.decode()] += 1
+    return uses
+
+
+def typed_uses() -> Counter:
+    floor = time.time() - 86400 * USE_DAYS
+    history = DATA / "fish" / "fish_history"
+    _, named = script_names()
+    typed: Counter = Counter()
+    if not named or not history.exists():
+        return typed
+    command = None
+    for raw in history.read_bytes().splitlines():
+        if raw.startswith(b"- cmd: "):
+            command = raw[7:]
+        elif raw.startswith(b"  when: ") and command is not None:
+            if raw[8:].isdigit() and int(raw[8:]) >= floor:
+                typed.update(name.decode() for name in set(named.findall(command)))
+            command = None
+    return typed
+
+
+def inventory(uses: dict[str, Counter], hosts: str) -> list[str]:
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".config/claude"))
+    skills = sorted(p.parent.name for p in (config / "skills").glob("*/SKILL.md"))
+    scripts, _ = script_names()
+    out = [f"# What exists, and how often it was used over {USE_DAYS} days on {hosts}, least used first"]
+    for title, names, counts in (
+        ("Skills: invocations", skills, uses["skills"]),
+        (f"Scripts in {key_of(scripts_dir())}: agent commands and typed commands naming them", scripts, uses["scripts"]),
+        ("MCP servers: calls", sorted(uses["mcp"]), uses["mcp"]),
+    ):
+        out.append(f"## {title}")
+        out.append(", ".join(f"{name} {counts[name]}" for name in sorted(names, key=lambda n: (counts[n], n))))
+    return out
+
+
+def fish_trace(floor: float) -> list[str]:
+    history = DATA / "fish" / "fish_history"
+    if not history.exists():
+        return []
+    counts: Counter = Counter()
+    command = None
+    for raw in history.read_text(errors="replace").splitlines():
+        if raw.startswith("- cmd: "):
+            command = raw[7:]
+        elif raw.startswith("  when: ") and command is not None:
+            if raw[8:].isdigit() and int(raw[8:]) >= floor:
+                counts[command.replace("\\n", " ⏎ ").replace("\\\\", "\\")] += 1
+            command = None
+    repeated = [(n, c) for c, n in counts.most_common(80) if n >= 2 and len(c) > 6]
+    out = [f"### fish, commands typed more than once ({sum(counts.values())} commands in all)"]
+    return out + [f"- ×{n} `{clip(c, 200)}`" for n, c in repeated]
+
+
+def browser_visits(floor: float) -> dict[str, list]:
+    sources = [("Firefox", HOME / ".config/mozilla/firefox/default/places.sqlite",
+                "select p.url, coalesce(p.title, ''), v.visit_date / 1000000 from moz_historyvisits v"
+                " join moz_places p on p.id = v.place_id where v.visit_date >= ?", int(floor * 1_000_000))]
+    for history in sorted(Path("/").glob(CHROME.lstrip("/"))):
+        sources.append(("Chrome", history,
+                        f"select u.url, coalesce(u.title, ''), v.visit_time / 1000000 - {CHROME_EPOCH} from visits v"
+                        " join urls u on u.id = v.url where v.visit_time >= ?", int((floor + CHROME_EPOCH) * 1_000_000)))
+    found: dict[str, list] = {}
+    for browser, path, query, since in sources:
+        if not path.exists():
+            continue
+        try:
+            db = sqlite3.connect(f"file:{quote(str(path))}?immutable=1", uri=True)
+            found.setdefault(browser, []).extend(db.execute(query, (since,)).fetchall())
+        except sqlite3.Error as error:
+            print(f"{path}: {error}", file=sys.stderr)
+    return found
+
+
+def browser_trace(browser: str, visits: list) -> list[str]:
+    hosts: Counter = Counter()
+    host_days: dict[str, set] = {}
+    pages: Counter = Counter()
+    page_days: dict[str, set] = {}
+    titles: dict[str, Counter] = {}
+    for url, title, at in visits:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https"):
+            continue
+        day = datetime.fromtimestamp(at).date()
+        hosts[parts.netloc] += 1
+        host_days.setdefault(parts.netloc, set()).add(day)
+        page = f"{parts.netloc}{parts.path}"
+        pages[page] += 1
+        page_days.setdefault(page, set()).add(day)
+        titles.setdefault(page, Counter())[title] += 1
+    out = [f"### {browser}, sites by visits ({len(visits)} visits in all)"]
+    out += [f"- {host}: {n} visits over {len(host_days[host])} days" for host, n in hosts.most_common(40)]
+    out.append(f"### {browser}, pages opened on 3 days or more")
+    regular = [(len(page_days[p]), n, p) for p, n in pages.items() if len(page_days[p]) >= 3]
+    for days, n, page in sorted(regular, reverse=True)[:50]:
+        out.append(f"- {days} days, {n} visits: {clip(page, 120)} — {clip(titles[page].most_common(1)[0][0], 80)}")
+    return out
+
+
+def traces(days: int) -> str:
+    floor = time.time() - 86400 * days
+    out = fish_trace(floor)
+    for browser, visits in browser_visits(floor).items():
+        out += browser_trace(browser, visits)
+    return "\n".join(out)
+
+
+def group_of(host: str) -> str:
+    return next((group for group, members in AGENT_SYNC.items() if host in members), host)
+
+
+def remote(args) -> None:
+    here = socket.gethostname()
+    report: dict = {"traces": traces(args.days), "typed": typed_uses()}
+    if args.sessions:
+        covered = json.loads(sys.stdin.read() or "{}")
+        found, reached = sessions(args.floor, covered, args.until, here)
+        report["sessions"] = [{"start": s.start.timestamp() if s.start else 0, "kind": f"{s.tool} {s.kind}", "text": s.render()} for s in found]
+        report["reached"] = reached
+        report["openings"] = openings(here)
+        report["uses"] = agent_uses()
+    print(json.dumps(report))
+
+
+def ask(host: str, command: list[str], payload: str) -> tuple[dict | None, str]:
+    try:
+        done = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, " ".join(command)],
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=SSH_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"no answer within {SSH_SECONDS} s"
+    if done.returncode == 255:
+        return None, "unreachable"
+    if done.returncode:
+        return None, f"failed: {clip(done.stderr, 300)}"
+    try:
+        return json.loads(done.stdout), ""
+    except ValueError:
+        return None, f"failed, unreadable answer: {clip(done.stdout or done.stderr, 300)}"
+
+
+def digest(since: float | None, until: float | None) -> None:
+    here = socket.gethostname()
+    script = "~/" + str(Path(__file__).resolve().relative_to(HOME))
+    covered = {} if since else load_covered()
+    found, reached = sessions(floor_of(since, covered), {k: v for k, v in covered.items() if k.startswith("~")}, until)
+    entries = [(s.start.timestamp() if s.start else 0, f"{s.tool} {s.kind}", s.render()) for s in found]
+    opened = openings()
+    uses = agent_uses()
+    uses["scripts"].update(typed_uses())
+    pulled, counted = {group_of(here)}, [here]
+    trace_out = [f"# What was typed and browsed over {TRACE_DAYS} days", f"## {here}", traces(TRACE_DAYS).strip() or "Nothing recorded."]
+    for host in HOSTS:
+        if host == here:
+            continue
+        group = group_of(host)
+        command = [script, "remote", "--days", str(TRACE_DAYS)]
+        payload = ""
+        if group not in pulled:
+            command += ["--sessions", "--floor", str(int(floor_of(since, covered, group)))]
+            command += ["--until", str(int(until))] if until else []
+            payload = json.dumps({k.partition(":")[2]: v for k, v in covered.items() if k.startswith(f"{group}:")})
+        report, problem = ask(host, command, payload)
+        trace_out += [f"## {host}", (report or {}).get("traces", "").strip() or problem[:1].upper() + problem[1:] or "Nothing recorded."]
+        if not report:
+            continue
+        counted.append(host)
+        uses["scripts"].update(report["typed"])
+        if "sessions" in report:
+            pulled.add(group)
+            entries += [(s["start"], s["kind"], s["text"]) for s in report["sessions"]]
+            reached.update({f"{group}:{k}": v for k, v in report["reached"].items()})
+            reached[f"@{group}"] = int(time.time())
+            opened += [tuple(o) for o in report["openings"]]
+            for kind, counts in report["uses"].items():
+                uses[kind].update(counts)
+    missing = [group for group in AGENT_SYNC if group not in pulled]
+    head = ["# Agent sessions"]
+    head += [f"No machine of {group} ({', '.join(AGENT_SYNC[group])}) answered: its sessions are not in this digest." for group in missing]
+    entries.sort(key=lambda e: e[0])
+    opened.sort(key=lambda o: o[0])
+    body = (
+        ["\n".join(head)]
+        + [text for _, _, text in entries]
+        + ["\n".join([f"# How each interactive session of the last {OPENING_DAYS} days opened"] + [f"- {line}" for _, line in opened])]
+        + ["\n".join(inventory(uses, ", ".join(counted)))]
+        + ["\n".join(trace_out)]
+    )
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_text("\n\n".join(body) + "\n")
+    if not until:
+        STORE.mkdir(parents=True, exist_ok=True)
+        PENDING.write_text("".join(f"{key}\t{size}\n" for key, size in sorted(reached.items())))
+    print(f"{OUT} — {OUT.stat().st_size // 1024} KB, {len(entries)} sessions, from {', '.join(counted)}")
+    for kind, count in Counter(kind for _, kind, _ in entries).most_common():
+        print(f"  {count} {kind}")
+    for group in missing:
+        print(f"  {group}: no machine answered, its sessions are missing")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Condense recent agent sessions and machine traces for a retrospective.")
+    parser.add_argument("mode", nargs="?", default="digest", choices=("digest", "done", "remote"))
+    parser.add_argument("--since", help="YYYY-MM-DD: every session touched since, covered or not")
+    parser.add_argument("--until", help="YYYY-MM-DD: last day a session may start; such a run covers nothing")
+    parser.add_argument("--days", type=int, default=TRACE_DAYS)
+    parser.add_argument("--sessions", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--floor", type=float, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    if args.mode == "remote":
+        args.until = float(args.until) if args.until else None
+        remote(args)
+        return
+    if args.mode == "done":
+        if not PENDING.exists():
+            sys.exit("digest done: nothing pending — run digest first")
+        covered = load_covered()
+        for entry in PENDING.read_text().splitlines():
+            key, _, size = entry.rpartition("\t")
+            covered[key] = max(covered.get(key, 0), int(size))
+        COVERED.write_text("".join(f"{key}\t{size}\n" for key, size in sorted(covered.items())))
+        PENDING.unlink()
+        print(f"{len(covered)} sessions covered")
+        return
+
+    since = datetime.strptime(args.since, "%Y-%m-%d").timestamp() if args.since else None
+    until = datetime.strptime(args.until, "%Y-%m-%d").timestamp() + 86400 if args.until else None
+    digest(since, until)
+
+
+if __name__ == "__main__":
+    main()

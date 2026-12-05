@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
+export PYTHONPATH=$root
+# Bytecode written into the plugin folder would hot-reload the plugin and kill a running listener.
+export PYTHONPYCACHEPREFIX=${XDG_CACHE_HOME:-$HOME/.cache}/souffleur/pycache
+# uv-managed CPython ships an OpenSSL that cannot find the NixOS CA bundle.
+exec uv run --quiet --no-project --no-managed-python --with websockets python -m souffleur "$@"

@@ -1,0 +1,30 @@
+{
+  "name": "afterburner",
+  "owner": {
+    "name": "Ilyas Turki",
+    "url": "https://github.com/ilyasturki"
+  },
+  "description": "Ilyas Turki's Claude Code setup: skills and extensions.",
+  "plugins": [
+    {
+      "name": "afterburner",
+      "source": "./",
+      "description": "The skills: clarify before building, commit, refactor, land, release, test, explain, write, and run a backlog as parallel sessions."
+    },
+    {
+      "name": "souffleur",
+      "source": "./plugins/souffleur",
+      "description": "A prompter for live calls: listens to both sides and hands Claude the transcript when you ask for help."
+    },
+    {
+      "name": "whatsapp",
+      "source": "./plugins/whatsapp",
+      "description": "Read and send WhatsApp messages, with the bridge started on demand."
+    },
+    {
+      "name": "copy-session-id",
+      "source": "./plugins/copy-session-id",
+      "description": "Adds /copy-session-id, which copies the session's ID to the clipboard."
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "name": "whatsapp",
+  "version": "0.1.0",
+  "description": "WhatsApp from Claude Code: the MCP server, and a skill that starts its bridge on demand"
+}
